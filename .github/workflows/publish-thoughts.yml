@@ -1,0 +1,66 @@
+name: Publish scheduled thoughts
+
+on:
+  schedule:
+    # 09:17 in Tehran. The queue enforces the two-day interval across month boundaries.
+    - cron: '47 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: publish-thoughts
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: queue
+        name: Prepare the next due thought
+        run: node scripts/publish-thought.mjs
+        env:
+          THOUGHT_QUEUE_01: ${{ secrets.THOUGHT_QUEUE_01 }}
+          THOUGHT_QUEUE_02: ${{ secrets.THOUGHT_QUEUE_02 }}
+          THOUGHT_QUEUE_03: ${{ secrets.THOUGHT_QUEUE_03 }}
+          THOUGHT_QUEUE_04: ${{ secrets.THOUGHT_QUEUE_04 }}
+          THOUGHT_QUEUE_05: ${{ secrets.THOUGHT_QUEUE_05 }}
+      - name: Verify the site builds
+        if: steps.queue.outputs.path != ''
+        run: |
+          npm ci
+          npm run build
+      - name: Publish the verified thought to main
+        if: steps.queue.outputs.path != ''
+        env:
+          POST_PATH: ${{ steps.queue.outputs.path }}
+          POST_SLUG: ${{ steps.queue.outputs.slug }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "$POST_PATH"
+          git commit -m "Publish queued thought: $POST_SLUG"
+          git push origin HEAD:main
+      - name: Start or retry Pages deployment for a queued publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$(git log -1 --format=%s)" != 'Publish queued thought: '* ]]; then
+            exit 0
+          fi
+          # A GITHUB_TOKEN push doesn't fire the push workflow; dispatch it explicitly.
+          commit=$(git rev-parse HEAD)
+          deployed=$(gh run list --workflow deploy.yml --commit "$commit" --limit 20 \
+            --json status,conclusion --jq 'any(.[]; .status != "completed" or .conclusion == "success")')
+          if [[ "$deployed" == 'false' ]]; then
+            gh workflow run deploy.yml --ref main
+          fi
