@@ -2,9 +2,14 @@ name: Publish scheduled thoughts
 
 on:
   schedule:
-    # 09:17 in Tehran. The queue enforces the two-day interval across month boundaries.
+    # 09:17 in Tehran. The script enforces each queue's publication interval.
     - cron: '47 5 * * *'
   workflow_dispatch:
+    inputs:
+      check_only:
+        description: Verify both queues without publishing
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -25,10 +30,34 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - id: previous
+        name: Check the previous queued publication deployed
+        if: inputs.check_only != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$(git log -1 --format=%s)" != 'Publish queued thought: '* ]]; then
+            exit 0
+          fi
+          commit=$(git rev-parse HEAD)
+          deployment=$(gh run list --workflow deploy.yml --commit "$commit" --limit 20 \
+            --json status,conclusion \
+            --jq 'if any(.[]; .conclusion == "success") then "success" elif any(.[]; .status != "completed") then "pending" else "missing" end')
+          if [[ "$deployment" != 'success' ]]; then
+            echo 'pending=true' >> "$GITHUB_OUTPUT"
+            if [[ "$deployment" == 'missing' ]]; then
+              gh workflow run deploy.yml --ref main
+            fi
+          fi
       - id: queue
         name: Prepare the next due thought
+        if: steps.previous.outputs.pending != 'true'
         run: node scripts/publish-thought.mjs
         env:
+          CHECK_ONLY: ${{ inputs.check_only }}
+          BEAUTY_SMILE_QUEUE_01: ${{ secrets.BEAUTY_SMILE_QUEUE_01 }}
+          BEAUTY_SMILE_QUEUE_02: ${{ secrets.BEAUTY_SMILE_QUEUE_02 }}
+          BEAUTY_SMILE_QUEUE_03: ${{ secrets.BEAUTY_SMILE_QUEUE_03 }}
           THOUGHT_QUEUE_01: ${{ secrets.THOUGHT_QUEUE_01 }}
           THOUGHT_QUEUE_02: ${{ secrets.THOUGHT_QUEUE_02 }}
           THOUGHT_QUEUE_03: ${{ secrets.THOUGHT_QUEUE_03 }}
@@ -50,17 +79,10 @@ jobs:
           git add -- "$POST_PATH"
           git commit -m "Publish queued thought: $POST_SLUG"
           git push origin HEAD:main
-      - name: Start or retry Pages deployment for a queued publication
+      - name: Start Pages deployment for the queued publication
+        if: steps.queue.outputs.path != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$(git log -1 --format=%s)" != 'Publish queued thought: '* ]]; then
-            exit 0
-          fi
           # A GITHUB_TOKEN push doesn't fire the push workflow; dispatch it explicitly.
-          commit=$(git rev-parse HEAD)
-          deployed=$(gh run list --workflow deploy.yml --commit "$commit" --limit 20 \
-            --json status,conclusion --jq 'any(.[]; .status != "completed" or .conclusion == "success")')
-          if [[ "$deployed" == 'false' ]]; then
-            gh workflow run deploy.yml --ref main
-          fi
+          gh workflow run deploy.yml --ref main
